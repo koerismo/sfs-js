@@ -10,12 +10,9 @@
 	"exports": {
 		".": "./dist/index.js",
 		"./dist/*": "./dist/*",
-		"./vsc": {
-			"default": "./dist/fs.vsc.js"
-		},
-		"./node": {
-			"default": "./dist/fs.node.js"
-		}
+		"./vsc": "./dist/adapters/fs.vsc.js",
+		"./node": "./dist/adapters/fs.node.js",
+		"./polyfill": "./dist/polyfill/index.js"
 	},
 	"devDependencies": {
 		"@types/bun": "latest",

@@ -1,5 +1,5 @@
-import { type ReadableFileSystem } from './index.js';
-import { FileType, type FileStat } from './filetypes.js';
+import { type ReadableFileSystem } from '../';
+import { FileType, type FileStat } from '../polyfill';
 import { readFile, readdir, stat } from 'fs/promises';
 
 export class NodeSystem implements ReadableFileSystem {
@@ -7,18 +7,22 @@ export class NodeSystem implements ReadableFileSystem {
 		try {
 			const file = await readFile(path);
 			return new Uint8Array(file);
-		}
-		catch {
-			return undefined;
+		} catch {
+			return;
 		}
 	}
 
-	async readDirectory(path: string): Promise<[string, FileType][] | undefined> {
+	async readDirectory(
+		path: string,
+	): Promise<[string, FileType][] | undefined> {
 		try {
-			const dirItems = await readdir(path, { withFileTypes: true, recursive: false });
+			const dirItems = await readdir(path, {
+				withFileTypes: true,
+				recursive: false,
+			});
 			const out = new Array<[string, FileType]>(dirItems.length);
 
-			for (let i=0; i<out.length; i++) {
+			for (let i = 0; i < out.length; i++) {
 				const entry = dirItems[i];
 
 				let type: FileType;
@@ -31,9 +35,8 @@ export class NodeSystem implements ReadableFileSystem {
 			}
 
 			return out;
-		}
-		catch {
-			return undefined;
+		} catch {
+			return;
 		}
 	}
 
@@ -45,10 +48,9 @@ export class NodeSystem implements ReadableFileSystem {
 				ctime: f.ctimeMs,
 				size: f.size,
 				type: f.isFile() ? FileType.File : FileType.Directory,
-			}
-		}
-		catch {
-			return undefined;
+			};
+		} catch {
+			return;
 		}
 	}
 }

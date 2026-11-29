@@ -1,7 +1,8 @@
 import { type ReadableFileSystem, __console__ as console } from './index.js';
-import { FileType, type FileStat } from './filetypes.js';
+import { makeExponentialCache, type CacheKey, type CacheTracker, type ExpoCacheConfig } from './cache.js';
+import { FileType, type FileStat } from './polyfill';
+
 import Path from 'path/posix';
-import { makeExpoCache, type CacheConstructorReturn } from './cache.js';
 
 const SIGNATURE = 0x55aa1234;
 const VER_MIN = 1;
@@ -43,23 +44,25 @@ export function normVpkPath(path: string) {
 	return path;
 }
 
-// TODO: Add some form of cache cleaning to prevent memory usage buildup!
 // TODO: Be more efficient with file reads & memory when accessing dir-inlined files!
 
 export interface VpkSystemConfig {
-	/** If true, VPK files will be kept in-memory as requested to avoid file re-reads. @default true */
-	cacheEnable: boolean;
-	/** If true, VPK files will be unloaded if there is no recent file activity. @default true */
-	cacheCleaning: boolean;
+	/**
+	 * When enabled, VPK files will be kept in-memory as requested to avoid file re-reads.
+	 * A {@link CacheTracker} is used to calculate the lifetimes of each file based on a file activity heuristic.
+	 */
+	cache: boolean;
+	/**
+	 * The configuration for the file cache tracker.
+	 */
+	cacheConfig?: ExpoCacheConfig;
 }
 
 function parseVpkSystemConfig(options?: Partial<VpkSystemConfig>) {
 	options ??= {};
-	options.cacheEnable ??= true;
-	options.cacheCleaning ??= true;
+	options.cache ??= true;
 	return options as VpkSystemConfig;
 }
-
 
 const FOLDER_ENTRY: Readonly<VpkFolderInfo> = Object.freeze({ type: FileType.Directory });
 
@@ -73,8 +76,8 @@ export class VpkSystem implements ReadableFileSystem {
 
 	config: VpkSystemConfig;
 	protected files:  Record<string, VpkFileInfo | VpkFolderInfo> = { '/': FOLDER_ENTRY };
-	protected cache?: Record<number, Uint8Array>;
-	protected cacheTracker?: CacheConstructorReturn<number>;
+	protected cache?: Record<CacheKey, Uint8Array>;
+	protected cacheTracker?: CacheTracker<CacheKey>;
 
 	protected treeSize: number = 0;
 	public readonly single: boolean;
@@ -86,12 +89,11 @@ export class VpkSystem implements ReadableFileSystem {
 		this.fs = fs;
 		this.single = !path.endsWith('_dir.vpk');
 		this.config = parseVpkSystemConfig(config);
-
-		if (this.config.cacheEnable) {
+		
+		if (this.config.cache) {
 			this.cache = {};
-			if (this.config.cacheCleaning) {
-				this.cacheTracker = makeExpoCache(this.#onVpkInactive.bind(this));
-			}
+			this.cacheTracker = makeExponentialCache(this.config.cacheConfig);
+			this.cacheTracker.onExpired(value => this.#onVpkInactive(+value));
 		}
 
 		// Setup paths
@@ -236,7 +238,7 @@ export class VpkSystem implements ReadableFileSystem {
 	}
 
 	async #getArchiveData(index: number): Promise<Uint8Array | undefined> {
-		this.cacheTracker?.onActivity(index);
+		this.cacheTracker?.activity(index);
 
 		const cached_data = this.cache?.[index];
 		if (cached_data) return cached_data;

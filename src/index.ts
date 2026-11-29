@@ -1,9 +1,9 @@
+import { FileType, type FileStat } from './polyfill';
 import { GameSystem, SteamCache, findSteamCache } from './game.js';
-import { FileType, type FileStat } from './filetypes.js';
 import { VpkSystem } from './vpk.js';
 
 export function setLogTarget(target: typeof __console__) {
-	if (!target) throw Error('Attempted to set console to undefined!')
+	if (!target) throw Error('Attempted to set console to undefined!');
 	__console__ = target;
 }
 
@@ -18,20 +18,19 @@ export {
 	VpkSystem,
 	SteamCache,
 	findSteamCache,
-
 	FileType,
 	FileStat,
-}
+};
 
 /** Implements a subset of the VSC FileSystem interface. */
 export interface ReadableFileSystem {
-	readFile(path: string): Promise<Uint8Array|undefined>;
-	readDirectory(path: string): Promise<[string, FileType][]|undefined>;
-	stat(path: string): Promise<FileStat|undefined>;
+	readFile(path: string): Promise<Uint8Array | undefined>;
+	readDirectory(path: string): Promise<[string, FileType][] | undefined>;
+	stat(path: string): Promise<FileStat | undefined>;
 }
 
 export enum InitState {
 	None,
 	Ready,
-	Error
+	Error,
 }

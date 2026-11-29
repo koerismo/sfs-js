@@ -1,6 +1,6 @@
 import { InitState, type ReadableFileSystem, __console__ as console } from './index.js';
-import { FileType, type FileStat } from './filetypes.js';
 import { VpkSystem, VpkSystemConfig } from './vpk.js';
+import { FileType, type FileStat } from './polyfill';
 
 import { parse as parseStringKV, KeyVRoot, KeyV, type KeyVChild } from 'fast-vdf';
 import Path from 'path/posix';
