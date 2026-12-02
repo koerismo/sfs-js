@@ -1,5 +1,8 @@
-import { InitState, type ReadableFileSystem, __console__ as console } from './index.js';
+import { InitState, type ReadableFileSystem, WritableFileSystem, __console__ as console } from './index.js';
 import { VpkSystem, VpkSystemConfig } from './vpk.js';
+import { FileSystemError } from './errors.js';
+import { FolderSystem } from './folder.js';
+
 import { FileType, type FileStat } from './polyfill';
 
 import { parse as parseStringKV, KeyVRoot, KeyV, type KeyVChild } from 'fast-vdf';
@@ -8,67 +11,6 @@ import { platform } from 'os';
 
 const GAMEINFO_PREFIX = '|gameinfo_path|';
 const ALL_SOURCE_PREFIX = '|all_source_engine_paths|';
-
-
-/** A simple folder-specific filesystem that works within the provided filesystem. */
-export class FolderSystem implements ReadableFileSystem {
-	public readonly kind = 'dir';
-	public readonly fs: ReadableFileSystem;
-	public readonly root: string;
-
-	constructor(fs: ReadableFileSystem, root: string) {
-		this.fs = fs;
-		this.root = root;
-	}
-
-	dispose() {}
-
-	async validate() {
-		try {
-			return (await this.fs.stat(this.root)) !== undefined;
-		} catch {
-			return false;
-		}
-	}
-
-	getPath(path: string): string {
-		return Path.join(this.root, path);
-	}
-
-	async readFile(path: string): Promise<Uint8Array | undefined> {
-		try {
-			return await this.fs.readFile(Path.join(this.root, path));
-		} catch {
-			return undefined;
-		}
-	}
-
-	async readDirectory(
-		path: string,
-	): Promise<[string, FileType][] | undefined> {
-		try {
-			const items = await this.fs.readDirectory(
-				Path.join(this.root, path),
-			);
-			if (items === undefined) return undefined;
-			return items;
-		} catch {
-			return undefined;
-		}
-	}
-
-	async stat(path: string): Promise<FileStat | undefined> {
-		try {
-			return await this.fs.stat(Path.join(this.root, path));
-		} catch {
-			return undefined;
-		}
-	}
-
-	toString() {
-		return `FolderSystem(path="${this.root}")`;
-	}
-}
 
 export type MountableSystem = FolderSystem | VpkSystem;
 
@@ -92,7 +34,7 @@ export class SteamCache {
 
 	applibcache: Record<string, string> = {};
 	appdircache: Record<string, string|undefined> = {};
-	public initialized: InitState = InitState.None;
+	public initialized: InitState = InitState.Unknown;
 	
 	static cachecache: Record<string, SteamCache> = {};
 	public static get(fs: ReadableFileSystem, root: string) {
@@ -108,7 +50,7 @@ export class SteamCache {
 
 	async parse(): Promise<boolean> {
 		if (this.initialized) return this.initialized === InitState.Ready;
-		this.initialized = InitState.Error;
+		this.initialized = InitState.Invalid;
 
 		// Get the list of libraries
 		const libfolders = await readKV(this.fs, Path.join(this.root, 'steamapps/libraryfolders.vdf'));
@@ -213,7 +155,7 @@ function parseGameSystemConfig(options?: Partial<GameSystemConfig>) {
 
 /** Represents a game filesystem. This filesystem exists in the context of the drive root. */
 export class GameSystem implements ReadableFileSystem {
-	fs: ReadableFileSystem;
+	fs: WritableFileSystem;
 	modroot: string;
 	steam: SteamCache;
 	config: GameSystemConfig;
@@ -221,12 +163,12 @@ export class GameSystem implements ReadableFileSystem {
 	name!: string;
 	appid?: string;
 	gameroot?: string;
-	state: InitState = InitState.None;
+	state: InitState = InitState.Unknown;
 
 	providers: [string[], MountableSystem][] = [];
 	_providersSorted: [string[], MountableSystem][] = [];
 
-	constructor(fs: ReadableFileSystem, root: string, steam?: SteamCache, config?: Partial<GameSystemConfig>) {
+	constructor(fs: WritableFileSystem, root: string, steam?: SteamCache, config?: Partial<GameSystemConfig>) {
 		this.fs = fs;
 		this.modroot = root;
 		this.steam = steam ?? findSteamCache(fs);
@@ -282,7 +224,7 @@ export class GameSystem implements ReadableFileSystem {
 	}
 
 	protected async parse(): Promise<boolean> {
-		this.state = InitState.Error;
+		this.state = InitState.Invalid;
 
 		// Read & parse gameinfo
 		const gameinfo = await readKV(this.fs, Path.join(this.modroot, 'gameinfo.txt'));
@@ -337,7 +279,7 @@ export class GameSystem implements ReadableFileSystem {
 					switch (mount_item.key) {
 						case 'vpk': {
 							let vpk_path = Path.join(dir_mount_root, mount_folder.key, mount_item.string());
-							if (await this.fs.stat(vpk_path + '.vpk'))
+							if (this.fs.exists(vpk_path + '.vpk'))
 								vpk_path += '.vpk';
 							else
 								vpk_path += '_dir.vpk';
@@ -373,7 +315,7 @@ export class GameSystem implements ReadableFileSystem {
 			if (searchPath.endsWith('.vpk')) {
 
 				// If this path doesn't exist, use XXX_dir.vpk instead.
-				if (!(await this.fs.stat(searchPath)))
+				if (!(await this.fs.exists(searchPath)))
 					searchPath = searchPath.slice(0, -4) + '_dir.vpk';
 
 				this.addVpk(qualifiers, searchPath);
@@ -386,18 +328,19 @@ export class GameSystem implements ReadableFileSystem {
 					const matchStr = parsedPath.name.slice(0, -1);
 					searchPath = parsedPath.dir;
 
-					const subItems = await this.fs.readDirectory(searchPath);
-					if (!subItems) continue;
+					try {
+						const subItems = await this.fs.readDirectory(searchPath);
+						for (const [subItem, subType] of subItems) {
+							if (!subItem.startsWith(matchStr)) continue;
+							if (subType === FileType.Directory) {
+								this.addFolder(qualifiers, Path.join(searchPath, subItem));
+							}
+							else if (subType === FileType.File && isDirVpkPath(subItem)) {
+								this.addVpk(qualifiers, Path.join(searchPath, subItem));
+							}
+						}
+					} catch {}
 
-					for (const [subItem, subType] of subItems) {
-						if (!subItem.startsWith(matchStr)) continue;
-						if (subType === FileType.Directory) {
-							this.addFolder(qualifiers, Path.join(searchPath, subItem));
-						}
-						else if (subType === FileType.File && isDirVpkPath(subItem)) {
-							this.addVpk(qualifiers, Path.join(searchPath, subItem));
-						}
-					}
 				} else {
 					// Simple normal paths!!
 					this.addFolder(qualifiers, searchPath);
@@ -409,7 +352,7 @@ export class GameSystem implements ReadableFileSystem {
 						pakIdx ++;
 						const strNN = pakIdx.toString().padStart(2, '0');
 						const pathNN = Path.join(searchPath, `pak${strNN}_dir.vpk`);
-						if (!(await this.fs.stat(pathNN))) break;
+						if (!(await this.fs.exists(pathNN))) break;
 						this.addVpk(qualifiers, pathNN);
 					}
 				}
@@ -440,8 +383,14 @@ export class GameSystem implements ReadableFileSystem {
 		// Filter down providers to the ones that actually work
 		const working: [string[], MountableSystem][] = [];
 		for (const provider of this.providers) {
-			if (await provider[1].validate()) working.push(provider);
-			else console.warn('Source', "'"+provider[1].getPath('')+"'", 'failed validation. This may mean that it is missing or corrupted!');
+			try {
+				await provider[1].validate();
+				working.push(provider);
+			} catch (e) {
+				console.warn(
+					'Source', "'"+provider[1].getPath('')+"'",
+					'failed validation:', e);
+			}
 		}
 
 		this.providers = working;
@@ -450,95 +399,118 @@ export class GameSystem implements ReadableFileSystem {
 		return true;
 	}
 
-	async validate() {
-		try {
-			if (!this.state) await this.parse();
-			return this.state === InitState.Ready;
-		}
-		catch(e) {
-			console.error(e);
-			return false;
-		}
+	async validate(reload = false): Promise<void> {
+		if (this.state == InitState.Ready)
+			return;
+		if (!reload && this.state === InitState.Invalid)
+			throw Error('Refusing to reload invalid game!');
+		await this.parse();
 	}
 
-	async readFile(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<Uint8Array | undefined> {
-		if (!await this.validate()) return;
+	async readFile(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<Uint8Array> {
+		await this.validate();
 
 		const providers = preferVpk ? this._providersSorted : this.providers;
 
 		for (const [qualifiers, system] of providers) {
-			if (qualifier && !qualifiers.includes(qualifier)) continue;
+			if (qualifier && !qualifiers.includes(qualifier))
+				continue;
 
-			const file = await system.readFile(path);
-			if (file === undefined) continue;
-			return file;
+			try {
+				return await system.readFile(path);
+			} catch {
+				continue;
+			}
 		}
 
-		return;
+		throw FileSystemError.FileNotFound(path);
 	}
 
-	async getRealPath(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<string | undefined> {
+	async getRealPath(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<string> {
 		const mount = await this.tracePathMount(path, qualifier, preferVpk);
-		if (!mount) return;
-
 		return mount[1].getPath(path);
 	}
 
-	async tracePathMount(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<[string[], MountableSystem] | undefined> {
-		if (!await this.validate()) return;
+	async tracePathMount(path: string, qualifier?: string, preferVpk=this.config.preferVpks): Promise<[string[], MountableSystem]> {
+		await this.validate();
 
 		const providers = preferVpk ? this._providersSorted : this.providers;
 
 		for (const provider of providers) {
-			if (qualifier && !provider[0].includes(qualifier)) continue;
+			if (qualifier && !provider[0].includes(qualifier))
+				continue;
 
-			const file = await provider[1].stat(path);
-			if (file === undefined) continue;
-			return provider;
+			try {
+				await provider[1].stat(path);
+				return provider;
+			} catch {
+				continue;
+			}
 		}
 
-		return;
+		throw FileSystemError.FileNotFound(path);
 	}
 
-	async readDirectory(path: string, qualifier?: string): Promise<[string, FileType][] | undefined> {
-		if (!await this.validate()) return;
+	async readDirectory(path: string, qualifier?: string): Promise<[string, FileType][]> {
+		await this.validate();
 
 		let exists = false;
 		const found: Record<string, true> = {};
 		const out: [string, FileType][] = [];
 
 		for (const provider of this.providers) {
-			if (qualifier && !provider[0].includes(qualifier)) continue;
+			if (qualifier && !provider[0].includes(qualifier))
+				continue;
 
-			const files = await provider[1].readDirectory(path);
-			if (files === undefined) continue;
-
-			exists = true;
-			f: for (const file of files) {
-				if (found[file[0]]) continue f;
-				found[file[0]] = true;
-				out.push(file);
+			try {
+				const files = await provider[1].readDirectory(path);
+				exists = true;
+				
+				for (const file of files) {
+					if (found[file[0]]) continue;
+					found[file[0]] = true;
+					out.push(file);
+				}
+			} catch {
+				continue;
 			}
 		}
 
-		if (exists) return out;
-		return;
+		if (!exists)
+			throw FileSystemError.FileNotFound(path);
+		
+		return out;
 	}
 
-	async stat(path: string, qualifier?: string): Promise<FileStat | undefined> {
-		if (!await this.validate()) return;
+	async stat(path: string, qualifier?: string): Promise<FileStat> {
+		await this.validate();
 
 		for (const [qualifiers, system] of this._providersSorted) {
-			if (qualifier && !qualifiers.includes(qualifier)) continue;
+			if (qualifier && !qualifiers.includes(qualifier))
+				continue;
 
-			const file = await system.stat(path);
-			if (file === undefined) continue;
-			return file;
+			try {
+				return await system.stat(path);
+			} catch {
+				continue;
+			}
 		}
 
-		return undefined;
+		throw FileSystemError.FileNotFound(path);
 	}
 
+	async exists(path: string, qualifier?: string): Promise<boolean> {
+		for (const [qualifiers, system] of this._providersSorted) {
+			if (qualifier && !qualifiers.includes(qualifier))
+				continue;
+
+			if (await system.exists(path))
+				return true;
+		}
+
+		return false;
+	}
+	
 	toString() {
 		return `GameSystem(name="${this.name}")`;
 	}
