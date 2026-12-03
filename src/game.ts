@@ -1,4 +1,4 @@
-import { InitState, type ReadableFileSystem, WritableFileSystem, __console__ as console } from './index.js';
+import { InitState, type ReadableFileSystem, __console__ as console } from './index.js';
 import { VpkSystem, VpkSystemConfig } from './vpk.js';
 import { FileSystemError } from './errors.js';
 import { FolderSystem } from './folder.js';
@@ -155,7 +155,7 @@ function parseGameSystemConfig(options?: Partial<GameSystemConfig>) {
 
 /** Represents a game filesystem. This filesystem exists in the context of the drive root. */
 export class GameSystem implements ReadableFileSystem {
-	fs: WritableFileSystem;
+	fs: ReadableFileSystem;
 	modroot: string;
 	steam: SteamCache;
 	config: GameSystemConfig;
@@ -168,7 +168,7 @@ export class GameSystem implements ReadableFileSystem {
 	providers: [string[], MountableSystem][] = [];
 	_providersSorted: [string[], MountableSystem][] = [];
 
-	constructor(fs: WritableFileSystem, root: string, steam?: SteamCache, config?: Partial<GameSystemConfig>) {
+	constructor(fs: ReadableFileSystem, root: string, steam?: SteamCache, config?: Partial<GameSystemConfig>) {
 		this.fs = fs;
 		this.modroot = root;
 		this.steam = steam ?? findSteamCache(fs);
