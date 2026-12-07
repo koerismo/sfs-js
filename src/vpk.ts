@@ -1,6 +1,6 @@
 import { type ReadableFileSystem, InitState, __console__ as console } from './index.js';
 import { makeExponentialCache, type CacheKey, type CacheTracker, type ExpoCacheConfig } from './cache.js';
-import { FileType, type FileStat } from './polyfill';
+import { FileType, type FileStat } from './polyfill/index.js';
 import { FileSystemError } from './errors.js';
 import Path from 'path/posix';
 
@@ -20,6 +20,7 @@ export interface VpkFolderInfo {
 const SIGNATURE = 0x55aa1234;
 const INDEX_INLINE = 0x7fff;
 
+const RE_SLASH = /[/\\]+/g;
 const SLASH = '/';
 const LE = true;
 
@@ -31,12 +32,14 @@ const FOLDER_ENTRY: Readonly<VpkFolderInfo> = Object.freeze({
  * The ideal path for a VPK is one which:
  * - Always starts with a `/`
  * - Never trails with a `/`
+ * - Is lowercase
  */
 export function normVpkPath(path: string) {
-	if (path.at(-1) === '/') path = path.slice(0, -1);
+	path = path.replace(RE_SLASH, SLASH);
+	if (path.length > 1 && path.at(-1) === '/') path = path.slice(0, -1);
 	if (path.startsWith('./')) path = path.slice(1);
 	else if (path.at(0) !== '/') path = '/' + path;
-	return path;
+	return path.toLowerCase();
 }
 
 // TODO: Be more efficient with file reads & memory when accessing dir-inlined files!
@@ -172,14 +175,26 @@ export class VpkSystem implements ReadableFileSystem {
 
 		// Read tree
 		while (true) {
-			const extension = readString();
+			let extension = readString();
 			if (!extension.length) break;
+			
+			if (extension === ' ') {
+				extension = '';
+			} else {
+				extension = '.' + extension;
+			}
 
 			while (true) {
 				let path = readString();
 				if (!path.length) break;
-				if (path === ' ') path = '';
-				if (path.length && !path.startsWith('/')) path = '/' + path;
+
+				if (path === ' ') {
+					path = '';
+				} else {
+					
+					if (path.length > 1 && path.at(-1) === '/') path = path.slice(0, -1);
+					if (path[0] !== '/') path = '/' + path;
+				}
 
 
 				// Add all subdirectories.
@@ -194,9 +209,11 @@ export class VpkSystem implements ReadableFileSystem {
 				}
 
 				while (true) {
-					const filename = readString();
+					let filename = readString();
 					if (!filename.length) break;
-					const fullpath = (path + '/' + filename + '.' + extension).trim();
+					if (filename === ' ') filename = '';
+
+					const fullpath = path + '/' + filename + extension;
 					this.files[fullpath] = readFileInfo();
 				}
 			}
@@ -290,13 +307,16 @@ export class VpkSystem implements ReadableFileSystem {
 		await this.validate();
 		path = normVpkPath(path);
 
+		if (path !== '/')
+			path += '/';
+
 		const out: [string, FileType][] = [];
 
 		for (const entryPath in this.files) {
 			if (entryPath === path) continue;
 			if (!entryPath.startsWith(path)) continue;
 
-			const slash_pos = entryPath.indexOf(SLASH, path.length + 1);
+			const slash_pos = entryPath.indexOf(SLASH, path.length);
 			if (slash_pos !== -1) continue;
 
 			out.push([Path.basename(entryPath), this.files[entryPath].type]);

@@ -4,7 +4,7 @@ export class FileSystemError extends Error {
 		public readonly path: string,
 		public readonly code: string,
 	) {
-		super(code + ':' + message + ',' + path);
+		super(code + ': ' + message + ', ' + path);
 	}
 
 	static FileNotFound(path: string): FileSystemError {

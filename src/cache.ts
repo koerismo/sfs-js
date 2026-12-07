@@ -1,4 +1,4 @@
-import { EventEmitter, type Event } from './polyfill';
+import { EventEmitter, type Event } from './polyfill/index.js';
 
 export type IndexedCallback<T> = (index: T) => void;
 export type CacheKey = number | string;

@@ -5,7 +5,8 @@
 	"main": "dist/index.js",
 	"scripts": {
 		"build": "tsc",
-		"watch": "tsc --watch"
+		"watch": "tsc --watch",
+		"test": "mocha ./test/*.test.ts"
 	},
 	"exports": {
 		".": "./dist/index.js",
@@ -16,8 +17,10 @@
 	},
 	"devDependencies": {
 		"@types/bun": "latest",
+		"@types/mocha": "^10.0.10",
 		"@types/node": "^25.9.12",
 		"@types/vscode": "^1.146.0",
+		"mocha": "^12.0.3",
 		"typescript": "^6.0.3"
 	},
 	"dependencies": {

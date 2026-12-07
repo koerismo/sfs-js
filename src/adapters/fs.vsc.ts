@@ -10,16 +10,16 @@ export class VSCodeSystem implements WritableFileSystem {
 	async readDirectory(
 		path: string,
 	): Promise<[string, FileType][]> {
-		return workspace.fs.readDirectory(Uri.file(path));
+		return await workspace.fs.readDirectory(Uri.file(path));
 	}
 
 	async stat(path: string): Promise<FileStat> {
-		return workspace.fs.stat(Uri.file(path));
+		return await workspace.fs.stat(Uri.file(path));
 	}
 
 	async exists(path: string): Promise<boolean> {
 		try {
-			workspace.fs.stat(Uri.file(path));
+			await workspace.fs.stat(Uri.file(path));
 			return true;
 		} catch {
 			return false;

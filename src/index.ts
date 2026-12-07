@@ -1,4 +1,4 @@
-import { FileType, type FileStat } from './polyfill';
+import { FileType, type FileStat } from './polyfill/index.js';
 import { GameSystem, SteamCache, findSteamCache } from './game.js';
 import { VpkSystem } from './vpk.js';
 

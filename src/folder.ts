@@ -1,5 +1,5 @@
 import { type ReadableFileSystem, __console__ as console } from './index.js';
-import { FileType, type FileStat } from './polyfill';
+import { FileType, type FileStat } from './polyfill/index.js';
 
 import Path from 'path/posix';
 
