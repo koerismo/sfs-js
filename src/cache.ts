@@ -1,38 +1,77 @@
-type IndexedCallback<T> = (index: T) => void;
-export type CacheConstructorReturn<T> = { onActivity: IndexedCallback<T>; dispose: () => void };
-export type CacheConstructor<Out, In = Out> = (onInactive: IndexedCallback<Out>) => CacheConstructorReturn<In>;
+import { EventEmitter, type Event } from './polyfill/index.js';
 
-export const makeExpoCache: CacheConstructor<number> = function(onInactive) {
-	const THRESHOLD = 0.5;
-	const INTERVAL = 0.5; // Minutes
-	const DECAY = 0.4 ** INTERVAL;
+export type IndexedCallback<T> = (index: T) => void;
+export type CacheKey = number | string;
 
-	const activityMap: Record<PropertyKey, number> = {};
+export interface CacheTracker<T> {
+	onExpired: Event<T>;
+	activity: IndexedCallback<T>;
+	dispose: () => void;
+}
+
+export interface ExpoCacheConfig {
+	/**
+	 * The minimum value before a key is considered inactive.
+	 * @default 0.5
+	 */
+	threshold: number;
+	/**
+	 * The check interval, in minutes.
+	 * @default 0.5
+	 */
+	interval: number;
+	/**
+	 * Decay to this amount of the original value each interval.
+	 * @default 0.4
+	 */
+	decay: number;
+	/**
+	 * The maximum value that any given entry can reach.
+	 * Each instance of activity adds 1.0 to the entry value.
+	 * @default 100.0
+	 */
+	maximum: number;
+}
+
+/**
+ * Creates an exponential lifetime decay cache.
+ */
+export const makeExponentialCache = function (
+	config: Partial<ExpoCacheConfig> = {},
+): CacheTracker<CacheKey> {
+	const maximum = config.maximum ?? 100.0;
+	const threshold = config.threshold ?? 0.5;
+	const interval = config.interval ?? 0.5; // Minutes
+	const decay = (config.decay ?? 0.4) ** interval;
+
+	const _onExpired = new EventEmitter<CacheKey>();
+	const activityMap: Record<CacheKey, number> = {};
+
 	const timer = setInterval(() => {
 		for (const idx in activityMap) {
-			const v = activityMap[idx] * DECAY;
-			if (v < THRESHOLD) {
+			const v = activityMap[idx] * decay;
+			if (v < threshold) {
 				delete activityMap[idx];
-				onInactive(+idx);
+				_onExpired.fire(idx);
 			} else {
 				activityMap[idx] = v;
 			}
 		}
-	}, 60_000 * INTERVAL);
+	}, 60_000 * interval);
 
 	// For node: Allow the main process to quit even if
 	// this loop is still running.
-	if (typeof timer === 'object' && 'unref' in timer)
-		timer.unref();
+	if (typeof timer === 'object' && 'unref' in timer) timer.unref();
 
 	return {
-		onActivity(key) {
-			activityMap[key] = Math.min((activityMap[key] ?? 0) + 1.0, 100.0);
+		onExpired: _onExpired.event.bind(_onExpired),
+		activity(key) {
+			activityMap[key] = Math.min((activityMap[key] ?? 0) + 1.0, maximum);
 		},
 		dispose() {
+			_onExpired.dispose();
 			clearInterval(timer);
-			if (typeof timer === 'object' && 'close' in timer)
-				timer.close();
+			if (typeof timer === 'object' && 'close' in timer) timer.close();
 		},
 	};
-}
+};

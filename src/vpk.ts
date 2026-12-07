@@ -1,15 +1,8 @@
-import { type ReadableFileSystem, __console__ as console } from './index.js';
-import { FileType, type FileStat } from './filetypes.js';
+import { type ReadableFileSystem, InitState, __console__ as console } from './index.js';
+import { makeExponentialCache, type CacheKey, type CacheTracker, type ExpoCacheConfig } from './cache.js';
+import { FileType, type FileStat } from './polyfill/index.js';
+import { FileSystemError } from './errors.js';
 import Path from 'path/posix';
-import { makeExpoCache, type CacheConstructorReturn } from './cache.js';
-
-const SIGNATURE = 0x55aa1234;
-const VER_MIN = 1;
-const VER_MAX = 2;
-const LE = true;
-const INDEX_INLINE = 0x7fff;
-
-const SLASH = '/';
 
 export interface VpkFileInfo {
 	type: FileType.File;
@@ -24,44 +17,50 @@ export interface VpkFolderInfo {
 	type: FileType.Directory;
 }
 
-export enum VpkVersion {
-	INVALID = -1,
-	NONE = 0,
-	V1 = 1,
-	V2 = 2,
-}
+const SIGNATURE = 0x55aa1234;
+const INDEX_INLINE = 0x7fff;
+
+const RE_SLASH = /[/\\]+/g;
+const SLASH = '/';
+const LE = true;
+
+const FOLDER_ENTRY: Readonly<VpkFolderInfo> = Object.freeze({
+	type: FileType.Directory
+});
 
 /**
  * The ideal path for a VPK is one which:
  * - Always starts with a `/`
  * - Never trails with a `/`
+ * - Is lowercase
  */
 export function normVpkPath(path: string) {
-	if (path.at(-1) === '/') path = path.slice(0, -1);
+	path = path.replace(RE_SLASH, SLASH);
+	if (path.length > 1 && path.at(-1) === '/') path = path.slice(0, -1);
 	if (path.startsWith('./')) path = path.slice(1);
 	else if (path.at(0) !== '/') path = '/' + path;
-	return path;
+	return path.toLowerCase();
 }
 
-// TODO: Add some form of cache cleaning to prevent memory usage buildup!
 // TODO: Be more efficient with file reads & memory when accessing dir-inlined files!
 
 export interface VpkSystemConfig {
-	/** If true, VPK files will be kept in-memory as requested to avoid file re-reads. @default true */
-	cacheEnable: boolean;
-	/** If true, VPK files will be unloaded if there is no recent file activity. @default true */
-	cacheCleaning: boolean;
+	/**
+	 * When enabled, VPK files will be kept in-memory as requested to avoid file re-reads.
+	 * A {@link CacheTracker} is used to calculate the lifetimes of each file based on a file activity heuristic.
+	 */
+	cache: boolean;
+	/**
+	 * The configuration for the file cache tracker.
+	 */
+	cacheConfig?: ExpoCacheConfig;
 }
 
 function parseVpkSystemConfig(options?: Partial<VpkSystemConfig>) {
 	options ??= {};
-	options.cacheEnable ??= true;
-	options.cacheCleaning ??= true;
+	options.cache ??= true;
 	return options as VpkSystemConfig;
 }
-
-
-const FOLDER_ENTRY: Readonly<VpkFolderInfo> = Object.freeze({ type: FileType.Directory });
 
 export class VpkSystem implements ReadableFileSystem {
 	public readonly kind = 'vpk';
@@ -69,12 +68,14 @@ export class VpkSystem implements ReadableFileSystem {
 	public readonly name: string; // XYZ
 	public readonly path: string; // ABC/XYZ_dir.vpk
 	public readonly root: string; // ABC/
-	public version: VpkVersion = VpkVersion.NONE;
+
+	public state = InitState.Unknown;
+	public version = 2;
 
 	config: VpkSystemConfig;
 	protected files:  Record<string, VpkFileInfo | VpkFolderInfo> = { '/': FOLDER_ENTRY };
-	protected cache?: Record<number, Uint8Array>;
-	protected cacheTracker?: CacheConstructorReturn<number>;
+	protected cache?: Record<CacheKey, Uint8Array>;
+	protected cacheTracker?: CacheTracker<CacheKey>;
 
 	protected treeSize: number = 0;
 	public readonly single: boolean;
@@ -86,12 +87,11 @@ export class VpkSystem implements ReadableFileSystem {
 		this.fs = fs;
 		this.single = !path.endsWith('_dir.vpk');
 		this.config = parseVpkSystemConfig(config);
-
-		if (this.config.cacheEnable) {
+		
+		if (this.config.cache) {
 			this.cache = {};
-			if (this.config.cacheCleaning) {
-				this.cacheTracker = makeExpoCache(this.#onVpkInactive.bind(this));
-			}
+			this.cacheTracker = makeExponentialCache(this.config.cacheConfig);
+			this.cacheTracker.onExpired(value => this.#onVpkInactive(+value));
 		}
 
 		// Setup paths
@@ -104,56 +104,60 @@ export class VpkSystem implements ReadableFileSystem {
 		this.cacheTracker?.dispose();
 	}
 
-	protected async parse(force: boolean=false): Promise<boolean> {
-		if (!force && this.version === VpkVersion.INVALID) return false;
+	protected async parse(): Promise<void> {
+		const startTime = performance.now();
 
 		// In case an error is thrown, leave us on invalid.
-		this.version = VpkVersion.INVALID;
+		this.state = InitState.Invalid;
 
-		// Read _dir.vpk
-		const bytes = (await this.fs.readFile(this.path))!;
-		if (!bytes) return false;
+		const bytes = await this.fs.readFile(this.path);
 		const view = new DataView(bytes.buffer);
 
-		if (view.getUint32(0, LE) !== SIGNATURE) throw Error('Invalid vpk signature!');
-		
-		const version = view.getUint32(4, LE);
-		if (version < VER_MIN || version > VER_MAX) throw Error(`Invalid vpk version! (${version})`);
-		const SIZE_HEADER = version === 2 ? 28 : 12;
-		this.version = version;
-		this.treeSize = view.getUint32(8, LE);
-
-		// V2 checksum stuff. Not used at the moment.
-		if (version === 2) {
-			const fileDataSize = view.getUint32(12, LE);
-			const archiveMD5Size = view.getUint32(16, LE);
-			const otherMD5Size = view.getUint32(20, LE);
-			const signatureSectionSize = view.getUint32(24, LE);
-		}
-
-		const TD = new TextDecoder();
-		let i = SIZE_HEADER;
-		
 		// The following was adapted from the pseudocode present on the VDC page.
 		// https://developer.valvesoftware.com/wiki/VPK_(file_format)
 
-		function readString(): string {
-			const start = i;
-			const end = bytes.indexOf(0x00, start);
-			if (end === -1) {
-				throw new Error('Failed to terminate string!');
-			}
-			i = end+1;
-			return TD.decode(bytes.slice(start, end));
-		}
+		if (view.byteLength < 12)
+			throw Error('File is <8 bytes large. Cannot parse as vpk!');
 
-		// struct VPKDirectoryEntry
-		function readFileInfo(): VpkFileInfo {
-			const crc           =  view.getUint32(i,    LE);
-			const preloadLength =  view.getUint16(i+4,  LE);
-			const archiveIndex  =  view.getUint16(i+6,  LE);
-			const entryOffset   =  view.getUint32(i+8,  LE);
-			const entryLength   =  view.getUint32(i+12, LE);
+		if (view.getUint32(0, LE) !== SIGNATURE)
+			throw Error('Invalid vpk signature!');
+		
+		const version = view.getUint32(4, LE);
+		this.version = version;
+
+		if (version < 1 || version > 2)
+			throw Error(`Invalid vpk version! (${version})`);
+
+		const headerSize = version === 2 ? 28 : 12;
+		const treeSize = view.getUint32(8, LE);
+		if (bytes.length < headerSize + treeSize)
+			throw Error('Invalid vpk treeSize!');
+
+		// V2 checksum stuff. Not used at the moment.
+		// if (version === 2) {
+		// 	const fileDataSize = view.getUint32(12, LE);
+		// 	const archiveMD5Size = view.getUint32(16, LE);
+		// 	const otherMD5Size = view.getUint32(20, LE);
+		// 	const signatureSectionSize = view.getUint32(24, LE);
+		// }
+
+		let i = headerSize;
+		const decoder = new TextDecoder();
+
+		const readString = () => {
+			const start = i;
+			i = bytes.indexOf(0x0, i);
+			if (i === -1) throw Error('Attempted to read past boundary!');
+			return decoder.decode(bytes.subarray(start, i++));
+		};
+
+		const readFileInfo = (): VpkFileInfo => {
+			const crc = view.getUint32(i, LE);
+			const preloadLength = view.getUint16(i + 4, LE);
+			const archiveIndex = view.getUint16(i + 6, LE);
+			const entryOffset = view.getUint32(i + 8, LE);
+			const entryLength = view.getUint32(i + 12, LE);
+			// + 0xff 0xff : terminator
 			i += 16 + 2;
 
 			const preloadBytes = bytes.slice(i, i + preloadLength);
@@ -171,14 +175,26 @@ export class VpkSystem implements ReadableFileSystem {
 
 		// Read tree
 		while (true) {
-			const extension = readString();
+			let extension = readString();
 			if (!extension.length) break;
+			
+			if (extension === ' ') {
+				extension = '';
+			} else {
+				extension = '.' + extension;
+			}
 
 			while (true) {
 				let path = readString();
 				if (!path.length) break;
-				if (path === ' ') path = '';
-				if (path.length && !path.startsWith('/')) path = '/' + path;
+
+				if (path === ' ') {
+					path = '';
+				} else {
+					
+					if (path.length > 1 && path.at(-1) === '/') path = path.slice(0, -1);
+					if (path[0] !== '/') path = '/' + path;
+				}
 
 
 				// Add all subdirectories.
@@ -193,26 +209,28 @@ export class VpkSystem implements ReadableFileSystem {
 				}
 
 				while (true) {
-					const filename = readString();
+					let filename = readString();
 					if (!filename.length) break;
-					const fullpath = (path+'/'+filename+'.'+extension).trim();
+					if (filename === ' ') filename = '';
+
+					const fullpath = path + '/' + filename + extension;
 					this.files[fullpath] = readFileInfo();
 				}
 			}
 		}
 
-		return true;
+		this.state = InitState.Ready;
+
+		const endTime = performance.now();
+		console.log(`Parsed ${Object.keys(this.files).length} entries from ${this.name} in ${(endTime - startTime).toFixed(3)}ms`);
 	}
 
-	async validate() {
-		try {
-			if (this.version === VpkVersion.NONE) await this.parse();
-		}
-		catch(e) {
-			console.error(e);
-		}
-		if (this.version === VpkVersion.INVALID) return false;
-		return true;
+	async validate(reload = false): Promise<void> {
+		if (this.state == InitState.Ready)
+			return;
+		if (!reload && this.state === InitState.Invalid)
+			throw Error('Refusing to reload invalid vpk!');
+		await this.parse();
 	}
 
 	getPath(path: string): string {
@@ -235,33 +253,33 @@ export class VpkSystem implements ReadableFileSystem {
 		delete this.cache[index];
 	}
 
-	async #getArchiveData(index: number): Promise<Uint8Array | undefined> {
-		this.cacheTracker?.onActivity(index);
+	async #getArchiveData(index: number): Promise<Uint8Array> {
+		this.cacheTracker?.activity(index);
 
 		const cached_data = this.cache?.[index];
 		if (cached_data) return cached_data;
 
 		const archive_path = this.#getArchivePath(index);
-		// If you're using the actual vscode API, that means this returns a node buffer. BE SURE TO ADD A UINT8ARRAY WRAPPER!!!
 		const archive_data = await this.fs.readFile(archive_path);
-		if (!archive_data) return undefined;
-		if (!(archive_data instanceof Uint8Array)) throw Error(`Expected Uint8Array return from readFile!`);
+		if (!(archive_data instanceof Uint8Array))
+			throw Error(`Expected Uint8Array return from readFile!`);
 
 		if (this.cache) this.cache[index] = archive_data;
 		return archive_data;
 	}
 
 	async getFileInfo(path: string): Promise<VpkFileInfo | VpkFolderInfo | undefined> {
-		if (!await this.validate()) return undefined;
+		await this.validate();
 		path = normVpkPath(path);
 		return this.files[path];
 	}
 
-	async readFile(path: string): Promise<Uint8Array | undefined> {
-		if (!await this.validate()) return undefined;
+	async readFile(path: string): Promise<Uint8Array> {
+		await this.validate();
 
 		const info = await this.getFileInfo(path);
-		if (!info || info.type !== FileType.File) return undefined;
+		if (!info || info.type !== FileType.File)
+			throw FileSystemError.FileNotFound(path);
 
 		// Entire file is stored in preloadBytes
 		if (!info.length) {
@@ -273,11 +291,9 @@ export class VpkSystem implements ReadableFileSystem {
 			offset += this.treeSize;
 		}
 
-		const archive_data = await this.#getArchiveData(info.archiveIndex);
-		if (!archive_data) return undefined;
-
 		// Make a sub-array without cloning the buffer to avoid an unnecessary copy
-		const archive_window = new Uint8Array(archive_data.buffer, offset, info.length);
+		const archive_data = await this.#getArchiveData(info.archiveIndex);
+		const archive_window = archive_data.subarray(offset, offset + info.length);
 
 		// Combine preloadBytes and body data in new buffer
 		const out_data = new Uint8Array(info.length + info.preloadBytes.length);
@@ -287,9 +303,12 @@ export class VpkSystem implements ReadableFileSystem {
 		return out_data;
 	}
 
-	async readDirectory(path: string): Promise<[string, FileType][] | undefined> {
-		if (!await this.validate()) return undefined;
+	async readDirectory(path: string): Promise<[string, FileType][]> {
+		await this.validate();
 		path = normVpkPath(path);
+
+		if (path !== '/')
+			path += '/';
 
 		const out: [string, FileType][] = [];
 
@@ -297,7 +316,7 @@ export class VpkSystem implements ReadableFileSystem {
 			if (entryPath === path) continue;
 			if (!entryPath.startsWith(path)) continue;
 
-			const slash_pos = entryPath.indexOf(SLASH, path.length + 1);
+			const slash_pos = entryPath.indexOf(SLASH, path.length);
 			if (slash_pos !== -1) continue;
 
 			out.push([Path.basename(entryPath), this.files[entryPath].type]);
@@ -306,14 +325,20 @@ export class VpkSystem implements ReadableFileSystem {
 		return out;
 	}
 
-	async stat(path: string): Promise<FileStat | undefined> {
+	async stat(path: string): Promise<FileStat> {
 		const file = await this.getFileInfo(path);
+		if (!file) throw FileSystemError.FileNotFound(path);
+
 		return file && { 
 			ctime: 0,
 			mtime: 0,
 			size: file.type === FileType.File ? file.length : 0,
 			type: file.type,
 		};
+	}
+
+	async exists(path: string): Promise<boolean> {
+		return (await this.getFileInfo(path)) !== undefined;
 	}
 
 	toString() {
